@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="az">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dresden tramvay şəbəkəsi — interaktiv xəritə</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+html,body{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#17212b}
+#app{height:100%;display:grid;grid-template-columns:320px 1fr}
+#panel{padding:16px;overflow:auto;background:#fff;border-right:1px solid #dce2e8;z-index:500}
+h1{font-size:20px;margin:0 0 6px} .sub{font-size:12px;color:#5d6874;line-height:1.45;margin-bottom:14px}
+#map{height:100%;min-height:420px;background:#e8edf0}
+#status{font-size:12px;color:#56616d;padding:9px;background:#f2f5f7;border-radius:8px;margin:10px 0}
+#search{width:100%;box-sizing:border-box;padding:10px;border:1px solid #cbd4dc;border-radius:8px;margin:6px 0 12px}
+.actions{display:flex;gap:7px;margin-bottom:12px}.actions button,.line button{border:1px solid #ccd5dc;background:#fff;border-radius:8px;padding:8px;cursor:pointer}
+.actions button{flex:1}.line{display:flex;align-items:center;gap:8px;padding:7px 4px;border-bottom:1px solid #edf0f2;font-size:13px}
+.line button{width:38px;font-weight:700}.line span{flex:1}.line small{color:#697580}
+#detail{font-size:12px;line-height:1.5;color:#46515b;margin-top:12px}
+.leaflet-popup-content{font-size:13px}
+@media(max-width:700px){#app{grid-template-columns:1fr;grid-template-rows:44% 56%}#panel{grid-row:2;border-right:0;border-top:1px solid #dce2e8;padding:11px}#map{grid-row:1;min-height:260px}h1{font-size:17px}.sub{margin-bottom:7px}}
+</style></head>
+<body><div id="app"><aside id="panel">
+<h1>Dresden tramvay xəritəsi</h1>
+<div class="sub">Rəsmi şəhər geodata qatları əsasında. Xəttə toxunaraq onu vurğula; dayanacağa toxunaraq adını və xidmət edən xətləri gör.</div>
+<div id="status">Məlumatlar yüklənir…</div>
+<input id="search" placeholder="Dayanacaq axtar…">
+<div class="actions"><button id="all">Bütün xətlər</button><button id="clear">Seçimi sil</button></div><div class="actions"><button id="live">Canlı nəqliyyat: aktivləşdir</button></div><div id="liveStatus" class="sub">Canlı tramvay mövqeləri hələ qoşulmayıb.</div>
+<div style="border-top:1px solid #e3e8ec;margin-top:12px;padding-top:12px">
+ <b style="font-size:14px">Dayanacaq üzrə real vaxt cədvəli</b>
+ <input id="stopSearch" placeholder="Məsələn: Postplatz, Hauptbahnhof…" autocomplete="off">
+ <div id="stopChoices"></div>
+ <div id="departures" class="sub">Dayanacaq seçdikdən sonra növbəti tramvaylar görünəcək.</div>
+</div>
+<div id="lines"></div>
+<div id="detail">Xətt seçilməyib. Xətt nömrəsinə toxun.</div>
+</aside><main id="map"></main></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map=L.map('map').setView([51.05,13.74],12);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(map);
+const colors={1:'#d94841',2:'#d39b22',3:'#2878bd',4:'#278a65',6:'#8855aa',7:'#d36b2e',8:'#2995a6',9:'#b14c7d',10:'#788b27',11:'#4d62a8',12:'#a36b36',13:'#268b8b'};
+const names=['1','2','3','4','6','7','8','9','10','11','12','13'];
+let routeLayers={},stopLayer=null,selected=null,routeFeatures=[],stopFeatures=[],liveSocket=null,liveMarkers={},liveOn=false;
+const status=document.getElementById('status'),detail=document.getElementById('detail');
+function lineNo(p){return String(p.slinie??p.linie??p.line??'').trim().replace(/^0+/,'')}
+function styleFeature(f){const n=lineNo(f.properties||{});return {color:colors[n]||'#65717c',weight:selected===null||selected===n?5:2,opacity:selected===null||selected===n?.9:.12};}
+function selectLine(n){
+ selected=n; Object.entries(routeLayers).forEach(([k,layers])=>layers.forEach(l=>l.setStyle({weight:selected===null||selected===k?5:2,opacity:selected===null||selected===k?.9:.12})));
+ document.querySelectorAll('.line button').forEach(b=>b.style.background=b.dataset.n===n? (colors[n]||'#e8edf0'):'#fff');
+ Object.entries(liveMarkers).forEach(([k,m])=>{const ln=k.split('-')[0];m.setStyle({opacity:selected===null||selected===ln?1:.18,fillOpacity:selected===null||selected===ln?1:.12});});
+ const f=routeFeatures.find(x=>lineNo(x.properties||{})===n);
+ if(f){const p=f.properties;detail.innerHTML='<b>Tramvay xətti '+n+'</b><br>'+((p.anfang||'')+' — '+(p.ende||''))+'<br>'+ (p.takt_bemerkung||'')+'<br><span style="color:#68737d">Xətt şəhərin rəsmi marşrut geometriyası əsasında göstərilir.</span>';}
+ else detail.textContent='Xətt '+n+' seçildi.';
+}
+function drawLines(data){
+ routeFeatures=data.features||[];
+ routeFeatures.forEach(f=>{const n=lineNo(f.properties||{});if(!colors[n])return;
+ const layer=L.geoJSON(f,{style:()=>styleFeature(f),onEachFeature:(feature,l)=>l.on('click',()=>selectLine(n))}).addTo(map);
+ (routeLayers[n] ||= []).push(layer);
+ });
+ const box=document.getElementById('lines');
+ names.forEach(n=>{Object.entries(liveMarkers).forEach(([k,m])=>{const ln=k.split('-')[0];m.setStyle({opacity:selected===null||selected===ln?1:.18,fillOpacity:selected===null||selected===ln?1:.12});});
+ const f=routeFeatures.find(x=>lineNo(x.properties||{})===n);const p=f?.properties||{};
+ const row=document.createElement('div');row.className='line';
+ const b=document.createElement('button');b.textContent=n;b.dataset.n=n;b.style.borderColor=colors[n];b.style.color=colors[n];b.onclick=()=>selectLine(n);
+ const s=document.createElement('span');s.textContent=(p.anfang||'')+(p.ende?' → '+p.ende:'')||'Tramvay xətti';
+ const small=document.createElement('small');small.textContent='xətt';
+ row.append(b,s,small);box.append(row);
+ });
+}
+function drawStops(data){
+ const feats=(data.features||[]).filter(f=>{const p=f.properties||{};return String(p.verkehrsmittel||'').toLowerCase().includes('straßenbahn')||String(p.verkehrende_linien||'').trim().length>0;});
+ stopFeatures=feats;
+ stopLayer=L.geoJSON({type:'FeatureCollection',features:feats},{
+ pointToLayer:(f,latlng)=>L.circleMarker(latlng,{radius:3.5,color:'#273746',weight:1,fillColor:'#fff',fillOpacity:.95}),
+ onEachFeature:(f,l)=>{const p=f.properties||{};l.bindPopup('<b>'+ (p.hst_name||p.name||'Dayanacaq')+'</b><br>Platforma: '+(p.steig||'—')+'<br>Xətlər: '+(p.verkehrende_linien||'—'));}
+ }).addTo(map);
+}
+function startLive(){
+ if(liveSocket && liveSocket.readyState===WebSocket.OPEN)return;
+ const ls=document.getElementById('liveStatus');
+ ls.textContent='Canlı məlumat serverinə qoşulur…';
+ try{
+  liveSocket=new WebSocket('wss://socket.tlm.solutions');
+  liveSocket.onopen=()=>{
+   liveOn=true;ls.textContent='Canlı bağlantı aktivdir. Tramvay mövqeləri yenilənir.';
+   liveSocket.send(JSON.stringify({regions:[0],lines:[1,2,3,4,6,7,8,9,10,11,12,13],positions:[],enrich:true}));
+   document.getElementById('live').textContent='Canlı nəqliyyat: qoşulub';
+  };
+  liveSocket.onmessage=(ev)=>{
+   let v;try{v=JSON.parse(ev.data)}catch(e){return}
+   const n=String(v.line??'');
+   if(!colors[n] || !Number.isFinite(Number(v.lat)) || !Number.isFinite(Number(v.lon)))return;
+   const key=n+'-'+String(v.run??v.id??'unknown');
+   const delay=Number(v.delayed||0);
+   const mins=Math.round(delay/60);
+   const delayText=delay>45?`${mins} dəq gecikir`:delay< -45?`${Math.abs(mins)} dəq tezdir`:'Vaxtındadır / gecikmə yoxdur';
+   const label=`Xətt ${n} · reys ${v.run??'—'}<br>${delayText}<br><small>Son yenilənmə: ${new Date(Number(v.time)||Date.now()).toLocaleTimeString('az-AZ')}</small>`;
+   if(!liveMarkers[key]){
+    liveMarkers[key]=L.circleMarker([v.lat,v.lon],{radius:7,color:'#fff',weight:2,fillColor:colors[n],fillOpacity:1}).addTo(map);
+    liveMarkers[key].bindTooltip('Tram '+n,{direction:'top'});
+   }else liveMarkers[key].setLatLng([v.lat,v.lon]);
+   liveMarkers[key].bindPopup(label);
+   liveMarkers[key].setStyle({fillColor:colors[n],opacity:selected===null||selected===n?1:.18,fillOpacity:selected===null||selected===n?1:.12});
+  };
+  liveSocket.onerror=()=>{ls.textContent='Canlı məlumat bağlantısında xəta. Xəritənin statik marşrutları işlək qalır.';};
+  liveSocket.onclose=()=>{liveOn=false;ls.textContent='Canlı bağlantı kəsildi. Yenidən qoşulmaq üçün düyməyə toxun.';document.getElementById('live').textContent='Canlı nəqliyyat: yenidən qoşul';};
+ }catch(e){ls.textContent='Bu brauzerdə WebSocket bağlantısı açıla bilmədi.';}
+}
+document.getElementById('live').onclick=startLive;
+
+let chosenStop=null, depTimer=null;
+const stopSearch=document.getElementById('stopSearch'), choices=document.getElementById('stopChoices'), depBox=document.getElementById('departures');
+let searchTimer=null;
+function safe(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+stopSearch.addEventListener('input',()=>{
+ clearTimeout(searchTimer); const q=stopSearch.value.trim();
+ if(q.length<2){choices.innerHTML='';return;}
+ searchTimer=setTimeout(async()=>{
+  choices.textContent='Dayanacaqlar axtarılır…';
+  try{
+   const u='https://webapi.vvo-online.de/tr/pointfinder?query='+encodeURIComponent(q)+'&stopsOnly=true&regionalOnly=true&showlines=true&limit=8&format=json';
+   const r=await fetch(u); if(!r.ok)throw Error('HTTP '+r.status);
+   const d=await r.json(); const pts=(d.Points||[]).map(x=>String(x).split('|')).filter(a=>a[0]&&/^\d+$/.test(a[0]));
+   choices.innerHTML='';
+   if(!pts.length){choices.textContent='Uyğun dayanacaq tapılmadı.';return;}
+   pts.forEach(a=>{
+    const b=document.createElement('button');b.textContent=a[3]+' · '+(a[7]||'dayanacaq');
+    b.style.cssText='display:block;width:100%;text-align:left;padding:8px;margin:3px 0;border:1px solid #d5dde3;border-radius:7px;background:#fff;cursor:pointer;font-size:12px';
+    b.onclick=()=>{chosenStop={id:a[0],name:a[3]};stopSearch.value=a[3];choices.innerHTML='';loadDepartures();if(depTimer)clearInterval(depTimer);depTimer=setInterval(loadDepartures,30000);};
+    choices.appendChild(b);
+   });
+  }catch(e){choices.textContent='Dayanacaq axtarışı alınmadı. İnternet bağlantısını yoxla.';}
+ },350);
+});
+function msDate(s){const m=String(s||'').match(/\/Date\((\d+)/);return m?Number(m[1]):NaN;}
+async function loadDepartures(){
+ if(!chosenStop)return;
+ depBox.textContent=chosenStop.name+' üçün cədvəl yenilənir…';
+ try{
+  const r=await fetch('https://webapi.vvo-online.de/dm',{method:'POST',headers:{'Content-Type':'application/json;charset=UTF-8'},body:JSON.stringify({stopid:chosenStop.id,limit:18,mot:['Tram'],shorttermchanges:true,format:'json'})});
+  if(!r.ok)throw Error('HTTP '+r.status);
+  const d=await r.json();
+  if(d.Status?.Code!=='Ok'){depBox.textContent=d.Status?.Message||'Bu dayanacaq üçün hazırda məlumat yoxdur.';return;}
+  const rows=d.Departures||[];
+  if(!rows.length){depBox.textContent='Hazırda tramvay gedişi tapılmadı.';return;}
+  depBox.innerHTML='<b>'+safe(d.Name||chosenStop.name)+'</b><br><span style="color:#71808b">Hər 30 saniyədə yenilənir · '+new Date().toLocaleTimeString('az-AZ')+'</span>';
+  rows.forEach(x=>{
+   const planned=msDate(x.ScheduledTime), real=msDate(x.RealTime)||planned;
+   const mins=Math.max(0,Math.round((real-Date.now())/60000));
+   const time=Number.isFinite(real)?new Date(real).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):'—';
+   const delay=Number.isFinite(planned)&&Number.isFinite(real)?Math.round((real-planned)/60000):0;
+   const row=document.createElement('div');row.style.cssText='display:flex;align-items:center;gap:7px;border-bottom:1px solid #edf0f2;padding:7px 0;color:#25313b';
+   const badge=document.createElement('b');badge.textContent=x.LineName||'?';badge.style.cssText=`min-width:28px;text-align:center;padding:5px;border-radius:6px;color:white;background:${colors[String(x.LineName)]||'#64748b'}`;
+   const middle=document.createElement('span');middle.style.flex='1';middle.innerHTML='<b>'+safe(x.Direction||'İstiqamət məlum deyil')+'</b><br><small style="color:#74808b">Platforma '+safe(x.Platform?.Name||'—')+(x.State==='Cancelled'?' · Ləğv edilib':delay>0?' · +'+delay+' dəq': '')+'</small>';
+   const right=document.createElement('b');right.style.cssText='font-size:13px;text-align:right';right.textContent=time+'\\n'+(mins===0?'indi':mins+' dəq');right.style.whiteSpace='pre-line';
+   row.append(badge,middle,right);depBox.appendChild(row);
+  });
+ }catch(e){depBox.textContent='Gediş məlumatını yükləmək mümkün olmadı. Bir az sonra yenidən yoxla.';}
+}
+
+document.getElementById('all').onclick=()=>selectLine(null);
+document.getElementById('clear').onclick=()=>{selectLine(null);map.setView([51.05,13.74],12);};
+document.getElementById('search').addEventListener('input',e=>{
+ const q=e.target.value.toLocaleLowerCase('de');
+ if(!q||!stopFeatures.length)return;
+ const f=stopFeatures.find(x=>String(x.properties?.hst_name||'').toLocaleLowerCase('de').includes(q));
+ if(f){const c=f.geometry.coordinates;map.setView([c[1],c[0]],16); }
+});
+Promise.all([
+ fetch('https://kommisdd.dresden.de/net4/public/ogcapi/collections/L457/items?limit=100').then(r=>r.json()),
+ fetch('https://kommisdd.dresden.de/net4/public/ogcapi/collections/L1233/items?limit=5000&bbox=13.55,50.97,13.95,51.18').then(r=>r.json())
+]).then(([routes,stops])=>{
+ if(!routes.features||!stops.features)throw new Error('GeoJSON məlumatı gözlənilən formatda deyil');
+ drawLines(routes);drawStops(stops);
+ status.textContent=`Yükləndi: ${routeFeatures.length} marşrut qeydi, ${stopFeatures.length} dayanacaq/platforma.`;
+ const bounds=L.featureGroup(Object.values(routeLayers).flat()).getBounds();
+ if(bounds.isValid())map.fitBounds(bounds.pad(.06));
+}).catch(err=>{status.textContent='Məlumat yüklənmədi: '+err.message+'. İnternet bağlantısını yoxla.';});
+</script></body></html>
